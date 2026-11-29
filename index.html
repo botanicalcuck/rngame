@@ -304,6 +304,36 @@ button.secondary:active { transform:scale(.97); }
 }
 .room-answer-option:hover { border-color:#f3d66b99; background:#29251f; }
 .room-status { margin-top:12px; color:#b5aea2; font-size:14px; }
+.countdown-card {
+  display:grid;
+  min-height:220px;
+  place-content:center;
+  margin:20px 0;
+  border:1px solid #f3d66b55;
+  border-radius:16px;
+  background:#201e1a;
+  text-align:center;
+}
+.countdown-card strong {
+  color:#f3d66b;
+  font-size:clamp(64px, 18vw, 100px);
+  line-height:1;
+  font-variant-numeric:tabular-nums;
+}
+.answer-attribution {
+  margin:16px 0 8px;
+  color:#f3d66b;
+  font-size:18px;
+  font-weight:bold;
+}
+.answer-progress {
+  margin:10px 0;
+  color:#9c9387;
+  font-size:12px;
+  font-weight:bold;
+  letter-spacing:1.6px;
+  text-transform:uppercase;
+}
 #screen {
   flex:1;
   overflow-anchor:none;
@@ -561,8 +591,11 @@ let roomState = null;
 let roomRole = "";
 let roomNotice = "";
 let onlineDraft = [];
+let roomCountdownTimer = null;
+let roomCountdownDisplayTimer = null;
 const ROOM_CAPACITY = 8;
 const ROOM_ROUNDS = 3;
+const ROOM_REVEAL_COUNTDOWN_MS = 3000;
 const defaultSettings = {
   redName: "Red",
   blueName: "Blue",
@@ -580,10 +613,14 @@ const textKeys = [
   "onlineCreateRoom", "onlineJoinRoom", "onlineNameLabel",
   "roomCodeLabel", "roomCodePlaceholder", "roomCreateButton",
   "roomJoinButton", "roomConnecting", "roomLobbyHeading",
+  "roomJoinNameLabel", "roomCreateNameLabel",
   "roomCopyButton", "roomPlayersLabel", "roomStartButton",
   "roomWaitingForHost", "roomMinPlayers", "roomPromptLabel",
   "roomDraftLabel", "roomSubmitButton", "roomSubmitted",
   "roomWaiting", "roomVoteHeading", "roomVoteButton",
+  "roomCountdownHeading", "roomCountdownCount", "roomCountdownWaiting",
+  "roomAnswersHeading", "roomAnswerOf", "roomSaid", "roomNextAnswer",
+  "roomStartVoting",
   "roomWaitVotes", "roomResultsHeading", "roomScoreLabel",
   "roomVotesLabel", "roomScoreHeading",
   "roomNextButton", "roomPlayAgainButton", "roomLeaveButton",
@@ -828,11 +865,13 @@ function showOnlineMenu() {
     <p>${copy("onlineDescription")}</p>
     ${roomNotice ? `<div class="notice" role="status">${escapeHtml(roomNotice)}</div>` : ""}
     <div class="room-form">
-      <label class="label" for="online-name">${copy("onlineNameLabel")}</label>
-      <input id="online-name" type="text" maxlength="18" value="${escapeHtml(settings.redName)}">
+      <label class="label" for="host-room-name">${copy("roomCreateNameLabel")}</label>
+      <input id="host-room-name" type="text" maxlength="18" value="${escapeHtml(settings.redName)}">
       <button class="primary" onclick="createOnlineRoom()">${copy("roomCreateButton")}</button>
     </div>
     <div class="room-form">
+      <label class="label" for="join-room-name">${copy("roomJoinNameLabel")}</label>
+      <input id="join-room-name" type="text" maxlength="18" value="${escapeHtml(settings.redName)}">
       <label class="label" for="room-code">${copy("roomCodeLabel")}</label>
       <input id="room-code" type="text" maxlength="7" placeholder="${copy("roomCodePlaceholder")}" autocomplete="off">
       <button class="primary" onclick="joinOnlineRoom()">${copy("roomJoinButton")}</button>
@@ -844,8 +883,8 @@ function showOnlineMenu() {
   `);
 }
 
-function getOnlineName() {
-  const field = document.getElementById("online-name");
+function getOnlineName(fieldId) {
+  const field = document.getElementById(fieldId);
   const name = (field ? field.value : settings.redName).trim().slice(0, 18);
   if (!name) {
     alert(gameText.text.emptyNameAlert);
@@ -867,7 +906,7 @@ function createOnlineRoom() {
     showOnlineMenu();
     return;
   }
-  const name = getOnlineName();
+  const name = getOnlineName("host-room-name");
   if (!name) return;
 
   roomCode = createRoomCode();
@@ -888,8 +927,10 @@ function createOnlineRoom() {
         totalRounds: ROOM_ROUNDS,
         prompt: "",
         wordBank: [],
+        countdownEndsAt: 0,
         players: [{ id: peerId, name, answer: [], score: 0, submitted: false, vote: null }],
         answerOrder: [],
+        revealIndex: 0,
         voteTokens: {}
       };
       roomNotice = "";
@@ -935,7 +976,7 @@ function joinOnlineRoom() {
     showOnlineMenu();
     return;
   }
-  const name = getOnlineName();
+  const name = getOnlineName("join-room-name");
   if (!name) return;
   const field = document.getElementById("room-code");
   const code = field ? field.value.trim().toUpperCase() : "";
@@ -1001,7 +1042,7 @@ function roomPlayer(id) {
 
 function sendRoomState(connection) {
   if (!roomState || !connection.open) return;
-  const isRevealed = ["results", "finished"].includes(roomState.stage);
+  const isRevealed = ["reveal", "voting", "results", "finished"].includes(roomState.stage);
   const recipient = connection.peer;
   const players = roomState.players.map(player => ({
     id: player.id,
@@ -1028,8 +1069,10 @@ function sendRoomState(connection) {
       totalRounds: roomState.totalRounds,
       prompt: roomState.prompt,
       wordBank: roomState.wordBank,
+      countdownEndsAt: roomState.countdownEndsAt,
       players,
       answerOrder: isRevealed ? roomState.answerOrder : [],
+      revealIndex: roomState.revealIndex,
       voteOptions
     }
   });
@@ -1103,9 +1146,11 @@ function handleGuestMessage(message) {
 }
 
 function isValidRoomSnapshot(state) {
-  if (!state || !["lobby", "playing", "voting", "results", "finished"].includes(state.stage) ||
+  if (!state || !["lobby", "playing", "countdown", "reveal", "voting", "results", "finished"].includes(state.stage) ||
       typeof state.hostId !== "string" || !Number.isSafeInteger(state.round) ||
       !Number.isSafeInteger(state.totalRounds) || typeof state.prompt !== "string" ||
+      !Number.isSafeInteger(state.countdownEndsAt) ||
+      !Number.isSafeInteger(state.revealIndex) || state.revealIndex < 0 ||
       !Array.isArray(state.players) || state.players.length < 1 ||
       state.players.length > ROOM_CAPACITY || !Array.isArray(state.wordBank) ||
       state.wordBank.length > 65 || !state.wordBank.every(word => words.includes(word))) {
@@ -1124,10 +1169,14 @@ function isValidRoomSnapshot(state) {
     playerIds.add(player.id);
   }
   if (!playerIds.has(state.hostId) ||
-      (state.stage !== "lobby" && !prompts.includes(state.prompt))) return false;
+      (state.stage !== "lobby" && !prompts.includes(state.prompt)) ||
+      (state.stage === "countdown" && state.countdownEndsAt <= 0)) return false;
   if (!Array.isArray(state.answerOrder) ||
       !state.answerOrder.every(id => playerIds.has(id)) ||
       new Set(state.answerOrder).size !== state.answerOrder.length) return false;
+  if (["reveal", "voting", "results", "finished"].includes(state.stage) &&
+      (state.answerOrder.length !== state.players.length ||
+       state.revealIndex >= state.answerOrder.length)) return false;
   return state.stage !== "voting" ||
     (Array.isArray(state.voteOptions) && state.voteOptions.length <= ROOM_CAPACITY - 1 &&
       state.voteOptions.every(option =>
@@ -1142,14 +1191,49 @@ function handleRoomSubmit(id, answer) {
       answer.some(word => !roomState.wordBank.includes(word))) return;
   player.answer = answer.slice();
   player.submitted = true;
-  if (roomState.players.every(entry => entry.submitted)) startRoomVoting();
+  if (roomState.players.every(entry => entry.submitted)) startRoomCountdown();
   broadcastRoomState();
 }
 
+function clearRoomCountdown() {
+  if (roomCountdownTimer !== null) {
+    clearTimeout(roomCountdownTimer);
+    roomCountdownTimer = null;
+  }
+  if (roomCountdownDisplayTimer !== null) {
+    clearInterval(roomCountdownDisplayTimer);
+    roomCountdownDisplayTimer = null;
+  }
+}
+
+function updateRoomCountdownDisplay() {
+  const countdown = document.getElementById("room-countdown");
+  if (!countdown || !roomState || roomState.stage !== "countdown") return;
+  countdown.textContent = String(
+    Math.max(0, Math.ceil((roomState.countdownEndsAt - Date.now()) / 1000))
+  );
+}
+
+function startRoomCountdown() {
+  clearRoomCountdown();
+  roomState.stage = "countdown";
+  roomState.countdownEndsAt = Date.now() + ROOM_REVEAL_COUNTDOWN_MS;
+  broadcastRoomState();
+  roomCountdownTimer = setTimeout(() => {
+    roomCountdownTimer = null;
+    if (!roomState || roomRole !== "host" || roomState.stage !== "countdown") return;
+    roomState.stage = "reveal";
+    roomState.answerOrder = roomState.players.map(player => player.id)
+      .sort(() => Math.random() - 0.5);
+    roomState.revealIndex = 0;
+    broadcastRoomState();
+  }, ROOM_REVEAL_COUNTDOWN_MS);
+}
+
 function startRoomVoting() {
+  if (roomRole !== "host" || !roomState || roomState.stage !== "reveal") return;
   roomState.stage = "voting";
-  roomState.answerOrder = roomState.players.map(player => player.id)
-    .sort(() => Math.random() - 0.5);
+  roomState.answerOrder = roomState.answerOrder.filter(id => roomPlayer(id));
   roomState.voteTokens = {};
   for (const voter of roomState.players) {
     roomState.voteTokens[voter.id] = roomState.answerOrder
@@ -1159,6 +1243,17 @@ function startRoomVoting() {
         targetId
       }));
   }
+}
+
+function nextRoomAnswer() {
+  if (roomRole !== "host" || !roomState || roomState.stage !== "reveal") return;
+  if (roomState.revealIndex < roomState.answerOrder.length - 1) {
+    roomState.revealIndex++;
+    broadcastRoomState();
+    return;
+  }
+  startRoomVoting();
+  broadcastRoomState();
 }
 
 function handleRoomVote(id, targetId) {
@@ -1186,10 +1281,13 @@ function finishRoomVoting() {
 }
 
 function startOnlineRound(isFirstRound) {
+  clearRoomCountdown();
   roomState.round = isFirstRound ? 1 : roomState.round + 1;
   roomState.prompt = prompts[Math.floor(Math.random() * prompts.length)];
   roomState.wordBank = drawWeightedWords(Math.min(65, words.length));
   roomState.answerOrder = [];
+  roomState.revealIndex = 0;
+  roomState.countdownEndsAt = 0;
   roomState.voteTokens = {};
   roomState.players.forEach(player => {
     player.answer = [];
@@ -1202,18 +1300,14 @@ function startOnlineRound(isFirstRound) {
 }
 
 function startRoomGame() {
-  if (roomRole !== "host" || !roomState || roomState.players.length < 2) return;
+  if (roomRole !== "host" || !roomState ||
+      roomState.stage !== "lobby" || roomState.players.length < 2) return;
   roomState.players.forEach(player => { player.score = 0; });
   startOnlineRound(true);
 }
 
 function nextRoomRound() {
   if (roomRole !== "host" || !roomState || roomState.stage !== "results") return;
-  if (roomState.round >= roomState.totalRounds) {
-    roomState.stage = "finished";
-    broadcastRoomState();
-    return;
-  }
   startOnlineRound(false);
 }
 
@@ -1266,6 +1360,7 @@ function copyRoomCode() {
 }
 
 function disconnectFromRoom() {
+  clearRoomCountdown();
   const connection = roomConnection;
   const peer = roomPeer;
   roomConnection = null;
@@ -1284,7 +1379,15 @@ function removeRoomPlayer(id) {
   const playerIndex = roomState.players.findIndex(player => player.id === id);
   if (playerIndex < 0) return;
   roomState.players.splice(playerIndex, 1);
+  const removedAnswerIndex = roomState.answerOrder.indexOf(id);
   roomState.answerOrder = roomState.answerOrder.filter(playerId => playerId !== id);
+  if (removedAnswerIndex >= 0 && removedAnswerIndex < roomState.revealIndex) {
+    roomState.revealIndex--;
+  }
+  roomState.revealIndex = Math.min(
+    roomState.revealIndex,
+    Math.max(0, roomState.answerOrder.length - 1)
+  );
   roomState.players.forEach(player => {
     if (player.vote === id) player.vote = null;
   });
@@ -1292,16 +1395,21 @@ function removeRoomPlayer(id) {
   for (const options of Object.values(roomState.voteTokens)) {
     options.splice(0, options.length, ...options.filter(option => option.targetId !== id));
   }
-  if (roomState.players.length < 2 && ["playing", "voting"].includes(roomState.stage)) {
+  if (roomState.players.length < 2 &&
+      ["playing", "countdown", "reveal", "voting"].includes(roomState.stage)) {
+    clearRoomCountdown();
     roomState.stage = "lobby";
     roomState.round = 0;
+    roomState.answerOrder = [];
+    roomState.revealIndex = 0;
+    roomState.countdownEndsAt = 0;
     roomState.players.forEach(player => {
       player.answer = [];
       player.submitted = false;
       player.vote = null;
     });
   } else if (roomState.stage === "playing" && roomState.players.every(player => player.submitted)) {
-    startRoomVoting();
+    startRoomCountdown();
   } else if (roomState.stage === "voting" && roomState.players.every(player => player.vote !== null)) {
     finishRoomVoting();
   }
@@ -1309,6 +1417,7 @@ function removeRoomPlayer(id) {
 }
 
 function leaveOnlineRoom(showMenu = true) {
+  clearRoomCountdown();
   const peer = roomPeer;
   roomConnections.forEach(connection => connection.close());
   roomConnections.clear();
@@ -1356,6 +1465,8 @@ function renderOnlineRoom() {
       </li>
     `;
   }).join("");
+  clearInterval(roomCountdownDisplayTimer);
+  roomCountdownDisplayTimer = null;
   let content = "";
 
   if (roomState.stage === "lobby") {
@@ -1394,6 +1505,13 @@ function renderOnlineRoom() {
         `}
       <p class="room-status">${copy("roomPlayersLabel", { count: players.length, max: ROOM_CAPACITY })}</p>
     `;
+  } else if (roomState.stage === "countdown") {
+    content = `
+      <div class="label">${copy("roomCountdownHeading")}</div>
+      <h1>${copy("roomCountdownCount")}</h1>
+      <div class="countdown-card"><strong id="room-countdown" aria-live="polite"></strong></div>
+      <p class="room-status">${copy("roomCountdownWaiting")}</p>
+    `;
   } else if (roomState.stage === "voting") {
     const hasVoted = Boolean(me && (roomRole === "host" ? me.vote !== null : me.voted));
     content = `
@@ -1406,6 +1524,28 @@ function renderOnlineRoom() {
             <span class="label">${index + 1}</span><br>${escapeHtml(option.text)}
           </button>
         `).join("")}
+      <p class="room-status">${copy("roomPlayersLabel", { count: players.length, max: ROOM_CAPACITY })}</p>
+    `;
+  } else if (roomState.stage === "reveal") {
+    const answerId = roomState.answerOrder[roomState.revealIndex];
+    const answerPlayer = roomPlayer(answerId);
+    const isLastAnswer = roomState.revealIndex === roomState.answerOrder.length - 1;
+    content = `
+      <div class="label">${copy("roomAnswersHeading")}</div>
+      <div class="prompt">${escapeHtml(roomState.prompt)}</div>
+      <div class="answer-progress">${copy("roomAnswerOf", {
+        number: roomState.revealIndex + 1,
+        total: roomState.answerOrder.length
+      })}</div>
+      <div class="answer-attribution">${copy("roomSaid", {
+        name: answerPlayer ? answerPlayer.name : ""
+      })}</div>
+      <div class="result">${escapeHtml(answerPlayer ? answerPlayer.answer.join(" ") : "")}</div>
+      ${hostControls
+        ? `<button class="primary" onclick="nextRoomAnswer()">${
+          isLastAnswer ? copy("roomStartVoting") : copy("roomNextAnswer")
+        }</button>`
+        : `<p class="room-status">${copy("roomWaitingForHost")}</p>`}
       <p class="room-status">${copy("roomPlayersLabel", { count: players.length, max: ROOM_CAPACITY })}</p>
     `;
   } else {
@@ -1424,7 +1564,7 @@ function renderOnlineRoom() {
           const player = roomPlayer(id);
           if (!player) return "";
           const voteCount = counts.get(id) || 0;
-          return `<li><div><strong>${escapeHtml(player.name)}</strong><div class="result">${escapeHtml(player.answer.join(" "))}</div></div>
+          return `<li><div><strong>${copy("roomSaid", { name: player.name })}</strong><div class="result">${escapeHtml(player.answer.join(" "))}</div></div>
             <span class="room-player-state">${copy("roomVotesLabel", { count: voteCount })}</span></li>`;
         }).join("")}
       </ul>
@@ -1433,9 +1573,7 @@ function renderOnlineRoom() {
         .map(player => `<li><span>${escapeHtml(player.name)}${winnerIds.includes(player.id) ? " ★" : ""}</span><strong>${player.score}</strong></li>`)
         .join("")}</ul>
       ${hostControls
-        ? roomState.stage === "finished"
-          ? `<button class="primary" onclick="startRoomGame()">${copy("roomPlayAgainButton")}</button>`
-          : `<button class="primary" onclick="nextRoomRound()">${copy("roomNextButton")}</button>`
+        ? `<button class="primary" onclick="nextRoomRound()">${copy("roomNextButton")}</button>`
         : `<p class="room-status">${copy("roomWaitingForHost")}</p>`}
     `;
   }
@@ -1445,6 +1583,10 @@ function renderOnlineRoom() {
       <button class="secondary" style="width:100%" onclick="showMainMenu()">${copy("roomLeaveButton")}</button>
     </div>
   `, roomState.stage !== "playing");
+  if (roomState.stage === "countdown") {
+    updateRoomCountdownDisplay();
+    roomCountdownDisplayTimer = setInterval(updateRoomCountdownDisplay, 100);
+  }
 }
 
 function startLocalGame() {

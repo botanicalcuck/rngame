@@ -1,4 +1,4 @@
-const CACHE_NAME = "ransom-notes-v2";
+const CACHE_NAME = "ransom-notes-v3";
 const APP_FILES = [
   "./",
   "./index.html",

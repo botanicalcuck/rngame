@@ -2,7 +2,7 @@
   "id": "./",
   "name": "Ransom Notes",
   "short_name": "Ransom Notes",
-  "description": "A silly two-player word-tile party game.",
+  "description": "A word-tile party game for pass-and-play or online rooms.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

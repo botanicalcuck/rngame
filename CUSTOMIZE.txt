@@ -17,7 +17,8 @@ Some phrases contain placeholders that are filled in during play:
   {status}  an HTTP status code in a loading error
 
 The menu-related entries include the pass-the-phone option, online room
-creation and joining, the room lobby, round progress, voting, and results.
+creation and joining, player names, the answer reveal countdown, answer
+attribution and navigation, voting, and results.
 The player handoff messages are used in pass-the-phone games.
 
 PROMPTS AND WORDS

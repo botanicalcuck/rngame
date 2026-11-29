@@ -21,8 +21,10 @@ repositories depends on the account plan.
 2. One player creates a room and shares the displayed room code.
 3. Friends enter that code to join. The host can start once at least two
    players are in the lobby; rooms support up to eight players.
-4. Everyone builds an answer from the same word bank, then votes anonymously
-   for another player's answer. The host advances the three-round game.
+4. Everyone builds an answer from the same word bank. After a short reveal
+   countdown, the host shows each named answer in turn, then opens anonymous
+   voting. Scores carry over as the host starts each next round; the room stays
+   open until players leave.
 
 Online rooms use PeerJS for signaling and WebRTC for peer-to-peer connections.
 Players need an internet connection, and the host must stay in the room for the
