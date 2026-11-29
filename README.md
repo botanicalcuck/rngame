@@ -1,7 +1,7 @@
 # Ransom Notes
 
-A two-player word-tile party game. It runs as a static site and can be installed
-to a phone's home screen.
+A word-tile party game with pass-the-phone play and online rooms. It runs as a
+static site and can be installed to a phone's home screen.
 
 ## Publish with GitHub Pages
 
@@ -14,6 +14,19 @@ The deployment includes only the game files, not editor settings or other
 repository files. Keep the repository public if you want the published game to
 be accessible without signing in; GitHub Pages availability for private
 repositories depends on the account plan.
+
+## Play online
+
+1. Open the published game and choose **Play online**.
+2. One player creates a room and shares the displayed room code.
+3. Friends enter that code to join. The host can start once at least two
+   players are in the lobby; rooms support up to eight players.
+4. Everyone builds an answer from the same word bank, then votes anonymously
+   for another player's answer. The host advances the three-round game.
+
+Online rooms use PeerJS for signaling and WebRTC for peer-to-peer connections.
+Players need an internet connection, and the host must stay in the room for the
+game to continue. Rooms are temporary and are not saved.
 
 ## Install on a phone
 

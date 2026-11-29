@@ -10,11 +10,15 @@ Keep the JSON punctuation and all existing keys so the game can load it.
 Some phrases contain placeholders that are filled in during play:
   {name}    a player name
   {number}  the round number
-  {count}   the number of tied rounds
+  {total}   the total number of online rounds
+  {count}   a score, player count, or number of tied rounds
+  {max}     the room's player limit
+  {score}   a player's online score
   {status}  an HTTP status code in a loading error
 
-The menu-related entries include the pass-the-phone option, the online
-"coming soon" message, and the player handoff between turns.
+The menu-related entries include the pass-the-phone option, online room
+creation and joining, the room lobby, round progress, voting, and results.
+The player handoff messages are used in pass-the-phone games.
 
 PROMPTS AND WORDS
 Edit prompts.txt to change the prompts. Put one prompt on each line.
