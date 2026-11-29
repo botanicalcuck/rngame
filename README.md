@@ -23,12 +23,15 @@ repositories depends on the account plan.
    players are in the lobby; rooms support up to eight players.
 4. Everyone builds an answer from the same word bank. After a short reveal
    countdown, the host shows each named answer in turn, then opens anonymous
-   voting. Scores carry over as the host starts each next round; the room stays
-   open until players leave.
+   voting for another player's answer (you can't vote for your own). Scores
+   carry over as the host starts each next round; the room stays open until
+   players leave.
 
 Online rooms use PeerJS for signaling and WebRTC for peer-to-peer connections.
 Players need an internet connection, and the host must stay in the room for the
-game to continue. Rooms are temporary and are not saved.
+game to continue. Active local games and online rooms are saved in the browser;
+if a page reloads, choose **Resume saved game** from the main menu. Rejoining an
+online room requires the host's room to still be available.
 
 ## Install on a phone
 

@@ -593,9 +593,13 @@ let roomNotice = "";
 let onlineDraft = [];
 let roomCountdownTimer = null;
 let roomCountdownDisplayTimer = null;
+let roomPeerId = "";
 const ROOM_CAPACITY = 8;
 const ROOM_ROUNDS = 3;
 const ROOM_REVEAL_COUNTDOWN_MS = 3000;
+const ROOM_RECONNECT_GRACE_MS = 60000;
+const ACTIVE_GAME_KEY = "ransomNotesActiveGame";
+const ROOM_PEER_ID_KEY = "ransomNotesRoomPeerId";
 const defaultSettings = {
   redName: "Red",
   blueName: "Blue",
@@ -618,6 +622,7 @@ const textKeys = [
   "roomWaitingForHost", "roomMinPlayers", "roomPromptLabel",
   "roomDraftLabel", "roomSubmitButton", "roomSubmitted",
   "roomWaiting", "roomVoteHeading", "roomVoteButton",
+  "roomVoteInstructions", "roomVoteForAnswer", "resumeGameButton",
   "roomCountdownHeading", "roomCountdownCount", "roomCountdownWaiting",
   "roomAnswersHeading", "roomAnswerOf", "roomSaid", "roomNextAnswer",
   "roomStartVoting",
@@ -755,6 +760,7 @@ function renderScreen(markup, animate = true) {
   const motionAllowed = animate && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   screen.classList.remove("screen-enter");
   screen.innerHTML = markup;
+  saveActiveGame();
   if (!motionAllowed) return;
 
   void screen.offsetWidth;
@@ -807,6 +813,135 @@ function startRound() {
   showPrompt();
 }
 
+function getRoomPeerId() {
+  if (roomPeerId) return roomPeerId;
+  const saved = sessionStorage.getItem(ROOM_PEER_ID_KEY);
+  roomPeerId = saved && /^rnplayer[a-f0-9]{16}$/.test(saved)
+    ? saved
+    : `rnplayer${Array.from(crypto.getRandomValues(new Uint8Array(8)))
+      .map(value => value.toString(16).padStart(2, "0")).join("")}`;
+  sessionStorage.setItem(ROOM_PEER_ID_KEY, roomPeerId);
+  return roomPeerId;
+}
+
+function createActiveGameSnapshot() {
+  if (roomState && roomCode && roomRole) {
+    return {
+      version: 1,
+      mode: "online",
+      role: roomRole,
+      roomCode,
+      peerId: roomRole === "host" ? `ransom${roomCode}` : getRoomPeerId(),
+      name: roomRole === "host"
+        ? roomPlayer(roomState.hostId)?.name || settings.redName
+        : roomPlayer(roomPeerId)?.name || settings.redName,
+      roomState: roomRole === "host" ? roomState : null,
+      onlineDraft,
+      savedAt: Date.now()
+    };
+  }
+  if (roomRole || !prompt || currentView === "menu") return null;
+  return {
+    version: 1,
+    mode: "local",
+    round,
+    prompt,
+    redAnswer,
+    blueAnswer,
+    banks,
+    previousBanks,
+    current,
+    roundWinner,
+    scores,
+    currentView,
+    savedAt: Date.now()
+  };
+}
+
+function saveActiveGame() {
+  if (currentView === "settings" || currentView === "online") return;
+  try {
+    const snapshot = createActiveGameSnapshot();
+    if (snapshot) localStorage.setItem(ACTIVE_GAME_KEY, JSON.stringify(snapshot));
+  } catch (error) {
+    console.error("Could not save the current game.", error);
+  }
+}
+
+function readActiveGameSnapshot() {
+  const saved = localStorage.getItem(ACTIVE_GAME_KEY);
+  if (!saved) return null;
+  try {
+    const snapshot = JSON.parse(saved);
+    if (!snapshot || snapshot.version !== 1 || !["local", "online"].includes(snapshot.mode)) {
+      throw new Error("Saved game has an unsupported format.");
+    }
+    return snapshot;
+  } catch (error) {
+    console.error("Could not read the saved game.", error);
+    localStorage.removeItem(ACTIVE_GAME_KEY);
+    return null;
+  }
+}
+
+function isValidLocalSnapshot(snapshot) {
+  const validPreviousBanks = snapshot.previousBanks === null ||
+    (snapshot.previousBanks && ["red", "blue"].every(player =>
+      Array.isArray(snapshot.previousBanks[player]) &&
+      snapshot.previousBanks[player].length <= 65 &&
+      snapshot.previousBanks[player].every(word => words.includes(word))));
+  return snapshot.mode === "local" &&
+    Number.isSafeInteger(snapshot.round) && snapshot.round > 0 &&
+    prompts.includes(snapshot.prompt) &&
+    Array.isArray(snapshot.redAnswer) && snapshot.redAnswer.length <= 15 &&
+    snapshot.redAnswer.every(word => words.includes(word)) &&
+    Array.isArray(snapshot.blueAnswer) && snapshot.blueAnswer.length <= 15 &&
+    snapshot.blueAnswer.every(word => words.includes(word)) &&
+    snapshot.banks && ["red", "blue"].every(player =>
+      Array.isArray(snapshot.banks[player]) && snapshot.banks[player].length <= 65 &&
+      snapshot.banks[player].every(word => words.includes(word))) &&
+    validPreviousBanks &&
+    ["red", "blue"].includes(snapshot.current) &&
+    ["prompt", "composer", "handoff", "reveal", "end"].includes(snapshot.currentView) &&
+    [null, "red", "blue", "tie"].includes(snapshot.roundWinner) &&
+    snapshot.scores && ["red", "blue", "ties"].every(key =>
+      Number.isSafeInteger(snapshot.scores[key]) && snapshot.scores[key] >= 0);
+}
+
+function resumeSavedGame() {
+  const snapshot = readActiveGameSnapshot();
+  if (!snapshot) {
+    showMainMenu();
+    return;
+  }
+  if (snapshot.mode === "online") {
+    resumeOnlineGame(snapshot);
+    return;
+  }
+  if (!isValidLocalSnapshot(snapshot)) {
+    localStorage.removeItem(ACTIVE_GAME_KEY);
+    showMainMenu();
+    return;
+  }
+  round = snapshot.round;
+  prompt = snapshot.prompt;
+  redAnswer = snapshot.redAnswer;
+  blueAnswer = snapshot.blueAnswer;
+  banks = snapshot.banks;
+  previousBanks = snapshot.previousBanks;
+  current = snapshot.current;
+  roundWinner = snapshot.roundWinner;
+  scores = snapshot.scores;
+  updateRound();
+  switch (snapshot.currentView) {
+    case "composer": showComposer(current); break;
+    case "handoff": showHandoff(current); break;
+    case "reveal": showReveal(current); break;
+    case "end": showEnd(); break;
+    default: showPrompt();
+  }
+}
+
 function updateRound() {
   document.getElementById("round").textContent = copy("round", { number: round });
   document.getElementById("scoreline").innerHTML =
@@ -818,13 +953,17 @@ function updateRound() {
 }
 
 function showMainMenu() {
-  if (roomPeer) leaveOnlineRoom(false);
+  if (roomPeer) {
+    localStorage.removeItem(ACTIVE_GAME_KEY);
+    leaveOnlineRoom(false);
+  }
   currentView = "menu";
   setTheme("");
   document.getElementById("scoreline").hidden = false;
   document.getElementById("settings-button").hidden = false;
   updateRound();
   document.getElementById("menu-button").hidden = true;
+  const savedGame = readActiveGameSnapshot();
   renderScreen(`
     <div class="menu-copy">
       <div class="label">${copy("menuLabel")}</div>
@@ -839,6 +978,9 @@ function showMainMenu() {
       <strong>${copy("onlineTitle")}</strong>
       <span>${copy("onlineDescription")}</span>
     </button>
+    ${savedGame ? `
+      <button class="primary" onclick="resumeSavedGame()">${copy("resumeGameButton")}</button>
+    ` : ""}
   `);
 }
 
@@ -912,6 +1054,10 @@ function createOnlineRoom() {
   roomCode = createRoomCode();
   roomRole = "host";
   roomNotice = gameText.text.roomConnecting;
+  startHostPeer(name, null);
+}
+
+function startHostPeer(name, restoredState) {
   currentView = "online";
   renderScreen(`<div class="notice" role="status">${escapeHtml(roomNotice)}</div>`);
   try {
@@ -920,7 +1066,7 @@ function createOnlineRoom() {
     document.getElementById("settings-button").hidden = true;
     peer.on("open", peerId => {
       if (roomPeer !== peer) return;
-      roomState = {
+      roomState = restoredState || {
         hostId: peerId,
         stage: "lobby",
         round: 0,
@@ -928,45 +1074,177 @@ function createOnlineRoom() {
         prompt: "",
         wordBank: [],
         countdownEndsAt: 0,
-        players: [{ id: peerId, name, answer: [], score: 0, submitted: false, vote: null }],
+        players: [{ id: peerId, sessionId: peerId, name, answer: [], score: 0, submitted: false, vote: null }],
         answerOrder: [],
         revealIndex: 0,
         voteTokens: {}
       };
+      roomState.hostId = peerId;
+      roomState.players.forEach(player => {
+        if (player.id === peerId) player.sessionId = peerId;
+      });
       roomNotice = "";
-      renderOnlineRoom();
+      broadcastRoomState();
+      scheduleRoomCountdown();
     });
     peer.on("connection", connection => {
       if (roomPeer !== peer) {
         connection.close();
         return;
       }
+      const previousConnection = roomConnections.get(connection.peer);
       roomConnections.set(connection.peer, connection);
       connection.on("data", message => {
         if (roomPeer === peer) handleHostMessage(connection, message);
       });
       connection.on("close", () => {
-        if (roomPeer === peer) removeRoomPlayer(connection.peer);
+        if (roomPeer === peer && roomConnections.get(connection.peer) === connection) {
+          roomConnections.delete(connection.peer);
+          scheduleRoomPlayerRemoval(connection.peer);
+        }
       });
       connection.on("error", error => console.error("Room connection failed.", error));
+      if (previousConnection && previousConnection !== connection) previousConnection.close();
     });
     peer.on("error", error => {
       if (roomPeer !== peer) return;
       console.error("Room peer failed.", error);
-      if (error.type === "unavailable-id") {
-        leaveOnlineRoom(false);
-        roomNotice = gameText.text.roomErrorJoin;
-      } else {
-        roomNotice = gameText.text.roomErrorPeer;
-        leaveOnlineRoom(false);
-      }
+      roomNotice = error.type === "unavailable-id"
+        ? gameText.text.roomErrorJoin
+        : gameText.text.roomErrorPeer;
+      leaveOnlineRoom(false);
       showOnlineMenu();
     });
   } catch (error) {
-    console.error("Could not create an online room.", error);
-    leaveOnlineRoom(false);
+    console.error("Could not open the online room.", error);
     roomNotice = gameText.text.roomErrorPeer;
+    leaveOnlineRoom(false);
     showOnlineMenu();
+  }
+}
+
+function resumeOnlineGame(snapshot) {
+  const validCode = typeof snapshot.roomCode === "string" &&
+    /^[A-HJ-NP-Z2-9]{7}$/.test(snapshot.roomCode);
+  const validPeerId = typeof snapshot.peerId === "string" &&
+    (snapshot.role === "host"
+      ? snapshot.peerId === `ransom${snapshot.roomCode}`
+      : /^rnplayer[a-f0-9]{16}$/.test(snapshot.peerId));
+  if (!validCode || !validPeerId || !validName(snapshot.name) ||
+      !["host", "guest"].includes(snapshot.role) ||
+      !Array.isArray(snapshot.onlineDraft) ||
+      snapshot.onlineDraft.length > 15 ||
+      !snapshot.onlineDraft.every(word => words.includes(word))) {
+    localStorage.removeItem(ACTIVE_GAME_KEY);
+    showMainMenu();
+    return;
+  }
+
+  roomCode = snapshot.roomCode;
+  roomRole = snapshot.role;
+  roomPeerId = snapshot.role === "guest" ? snapshot.peerId : "";
+  onlineDraft = snapshot.onlineDraft;
+  roomNotice = gameText.text.roomConnecting;
+  if (snapshot.role === "host") {
+    if (!isValidHostRoomSnapshot(snapshot.roomState, snapshot.peerId)) {
+      localStorage.removeItem(ACTIVE_GAME_KEY);
+      roomRole = "";
+      roomCode = "";
+      showMainMenu();
+      return;
+    }
+    roomState = snapshot.roomState;
+    startHostPeer(snapshot.name, roomState);
+    return;
+  }
+  roomState = null;
+  startGuestPeer(snapshot.roomCode, snapshot.name, snapshot.peerId);
+}
+
+function isValidHostRoomSnapshot(state, expectedHostId) {
+  return state && state.hostId === expectedHostId &&
+    ["lobby", "playing", "countdown", "reveal", "voting", "results"].includes(state.stage) &&
+    Number.isSafeInteger(state.round) && state.round >= 0 &&
+    Number.isSafeInteger(state.totalRounds) && state.totalRounds > 0 &&
+    typeof state.prompt === "string" &&
+    (state.stage === "lobby" || prompts.includes(state.prompt)) &&
+    Array.isArray(state.wordBank) && state.wordBank.length <= 65 &&
+    state.wordBank.every(word => words.includes(word)) &&
+    Array.isArray(state.players) && state.players.length >= 1 &&
+    state.players.length <= ROOM_CAPACITY &&
+    state.players.every(player => player && typeof player.id === "string") &&
+    state.players.some(player => player.id === expectedHostId) &&
+    state.players.every(player =>
+      player && typeof player.id === "string" && validName(player.name) &&
+      player.name.length <= 18 && Number.isSafeInteger(player.score) && player.score >= 0 &&
+      Array.isArray(player.answer) && player.answer.length <= 15 &&
+      player.answer.every(word => words.includes(word)) &&
+      typeof player.submitted === "boolean" &&
+      (player.vote === null || typeof player.vote === "string")) &&
+    Array.isArray(state.answerOrder) &&
+    state.answerOrder.every(id => state.players.some(player => player.id === id)) &&
+    Number.isSafeInteger(state.revealIndex) && state.revealIndex >= 0 &&
+    (!["reveal", "voting", "results"].includes(state.stage) ||
+      (state.answerOrder.length === state.players.length &&
+        state.revealIndex < state.answerOrder.length)) &&
+    (state.stage !== "countdown" ||
+      (Number.isSafeInteger(state.countdownEndsAt) && state.countdownEndsAt > 0)) &&
+    state.voteTokens && typeof state.voteTokens === "object" &&
+    !Array.isArray(state.voteTokens) &&
+    Object.entries(state.voteTokens).every(([playerId, options]) =>
+      state.players.some(player => player.id === playerId) &&
+      Array.isArray(options) && options.every(option =>
+        option && typeof option.token === "string" &&
+        state.players.some(player => player.id === option.targetId) &&
+        option.targetId !== playerId));
+}
+
+function startGuestPeer(code, name, peerId) {
+  currentView = "online";
+  roomRole = "guest";
+  roomCode = code;
+  roomPeerId = peerId;
+  renderScreen(`<div class="notice" role="status">${escapeHtml(roomNotice)}</div>`);
+  try {
+    const peer = new Peer(peerId);
+    roomPeer = peer;
+    document.getElementById("settings-button").hidden = true;
+    peer.on("open", () => {
+      if (roomPeer !== peer) return;
+      const connection = peer.connect(`ransom${code}`, { reliable: true });
+      roomConnection = connection;
+      connection.on("open", () => {
+        if (roomPeer === peer && roomConnection === connection) {
+          connection.send({ type: "join", name });
+        }
+      });
+      connection.on("data", message => {
+        if (roomPeer === peer && roomConnection === connection) handleGuestMessage(message);
+      });
+      connection.on("close", () => {
+        if (roomConnection !== connection || roomRole !== "guest") return;
+        roomNotice = gameText.text.roomErrorDisconnected;
+        disconnectFromRoom();
+      });
+      connection.on("error", error => {
+        if (roomConnection !== connection) return;
+        console.error("Could not connect to the room.", error);
+        roomNotice = gameText.text.roomErrorJoin;
+        disconnectFromRoom();
+      });
+    });
+    peer.on("error", error => {
+      if (roomPeer !== peer) return;
+      console.error("Room peer failed.", error);
+      roomNotice = error.type === "peer-unavailable"
+        ? gameText.text.roomErrorRoomNotFound
+        : gameText.text.roomErrorPeer;
+      disconnectFromRoom();
+    });
+  } catch (error) {
+    console.error("Could not resume the online room.", error);
+    roomNotice = gameText.text.roomErrorPeer;
+    disconnectFromRoom();
   }
 }
 
@@ -989,52 +1267,11 @@ function joinOnlineRoom() {
   roomCode = code;
   roomRole = "guest";
   roomNotice = gameText.text.roomConnecting;
-  renderScreen(`<div class="notice" role="status">${escapeHtml(roomNotice)}</div>`);
-  try {
-    const peer = new Peer();
-    roomPeer = peer;
-    document.getElementById("settings-button").hidden = true;
-    peer.on("open", () => {
-      if (roomPeer !== peer) return;
-      const connection = peer.connect(`ransom${code}`, { reliable: true });
-      roomConnection = connection;
-      connection.on("open", () => {
-        if (roomPeer === peer && roomConnection === connection) {
-          connection.send({ type: "join", name });
-        }
-      });
-      connection.on("data", message => {
-        if (roomPeer === peer && roomConnection === connection) handleGuestMessage(message);
-      });
-      connection.on("close", () => {
-        if (roomConnection !== connection) return;
-        if (roomRole !== "guest") return;
-        roomNotice = gameText.text.roomErrorDisconnected;
-        disconnectFromRoom();
-      });
-      connection.on("error", error => {
-        if (roomConnection !== connection) return;
-        console.error("Could not connect to the room.", error);
-        roomNotice = gameText.text.roomErrorJoin;
-        disconnectFromRoom();
-      });
-    });
-    peer.on("error", error => {
-      if (roomPeer !== peer) return;
-      console.error("Room peer failed.", error);
-      roomNotice = error.type === "peer-unavailable"
-        ? gameText.text.roomErrorRoomNotFound
-        : gameText.text.roomErrorPeer;
-      disconnectFromRoom();
-    });
-  } catch (error) {
-    console.error("Could not join the online room.", error);
-    roomNotice = gameText.text.roomErrorPeer;
-    disconnectFromRoom();
-  }
+  startGuestPeer(code, name, getRoomPeerId());
 }
 
 const roomConnections = new Map();
+const roomDisconnectTimers = new Map();
 
 function roomPlayer(id) {
   return roomState && roomState.players.find(player => player.id === id);
@@ -1080,6 +1317,7 @@ function sendRoomState(connection) {
 
 function broadcastRoomState() {
   if (!roomState) return;
+  saveActiveGame();
   for (const connection of roomConnections.values()) {
     if (connection.open) sendRoomState(connection);
   }
@@ -1090,12 +1328,24 @@ function handleHostMessage(connection, message) {
   if (!roomState || !message || typeof message !== "object") return;
   const id = connection.peer;
   if (message.type === "join") {
-    if (roomState.stage !== "lobby") {
-      connection.send({ type: "room-error", error: "not-lobby" });
+    const disconnectTimer = roomDisconnectTimers.get(id);
+    if (disconnectTimer !== undefined) {
+      clearTimeout(disconnectTimer);
+      roomDisconnectTimers.delete(id);
+    }
+    const existingPlayer = roomPlayer(id);
+    if (existingPlayer) {
+      if (typeof message.name !== "string" || !message.name.trim()) {
+        connection.send({ type: "room-error", error: "join" });
+        return;
+      }
+      existingPlayer.name = message.name.trim().slice(0, 18);
+      sendRoomState(connection);
+      broadcastRoomState();
       return;
     }
-    if (roomPlayer(id)) {
-      sendRoomState(connection);
+    if (roomState.stage !== "lobby") {
+      connection.send({ type: "room-error", error: "not-lobby" });
       return;
     }
     if (roomState.players.length >= ROOM_CAPACITY) {
@@ -1107,19 +1357,38 @@ function handleHostMessage(connection, message) {
       connection.send({ type: "room-error", error: "join" });
       return;
     }
-    roomState.players.push({ id, name, answer: [], score: 0, submitted: false, vote: null });
+    roomState.players.push({
+      id,
+      sessionId: id,
+      name,
+      answer: [],
+      score: 0,
+      submitted: false,
+      vote: null
+    });
     sendRoomState(connection);
     broadcastRoomState();
     return;
   }
 
   if (!roomPlayer(id)) return;
-  if (message.type === "submit" && roomState.stage === "playing") {
+  if (message.type === "leave") {
+    removeRoomPlayer(id);
+  } else if (message.type === "submit" && roomState.stage === "playing") {
     handleRoomSubmit(id, message.answer);
   } else if (message.type === "vote" && roomState.stage === "voting") {
     const token = (roomState.voteTokens[id] || []).find(option => option.token === message.token);
     if (token) handleRoomVote(id, token.targetId);
   }
+}
+
+function scheduleRoomPlayerRemoval(id) {
+  const previousTimer = roomDisconnectTimers.get(id);
+  if (previousTimer !== undefined) clearTimeout(previousTimer);
+  roomDisconnectTimers.set(id, setTimeout(() => {
+    roomDisconnectTimers.delete(id);
+    if (!roomConnections.has(id)) removeRoomPlayer(id);
+  }, ROOM_RECONNECT_GRACE_MS));
 }
 
 function handleGuestMessage(message) {
@@ -1142,6 +1411,10 @@ function handleGuestMessage(message) {
   roomState = message.state;
   roomNotice = "";
   if (roomState.stage !== "playing") onlineDraft = [];
+  else if (roomState.players.some(player => player.id === roomPeerId && player.submitted)) {
+    onlineDraft = [];
+  }
+  saveActiveGame();
   renderOnlineRoom();
 }
 
@@ -1219,6 +1492,13 @@ function startRoomCountdown() {
   roomState.stage = "countdown";
   roomState.countdownEndsAt = Date.now() + ROOM_REVEAL_COUNTDOWN_MS;
   broadcastRoomState();
+  scheduleRoomCountdown();
+}
+
+function scheduleRoomCountdown() {
+  if (!roomState || roomRole !== "host" || roomState.stage !== "countdown") return;
+  if (roomCountdownTimer !== null) clearTimeout(roomCountdownTimer);
+  const remaining = Math.max(0, roomState.countdownEndsAt - Date.now());
   roomCountdownTimer = setTimeout(() => {
     roomCountdownTimer = null;
     if (!roomState || roomRole !== "host" || roomState.stage !== "countdown") return;
@@ -1227,7 +1507,7 @@ function startRoomCountdown() {
       .sort(() => Math.random() - 0.5);
     roomState.revealIndex = 0;
     broadcastRoomState();
-  }, ROOM_REVEAL_COUNTDOWN_MS);
+  }, remaining);
 }
 
 function startRoomVoting() {
@@ -1318,11 +1598,13 @@ function toggleOnlineWord(index) {
   const existing = onlineDraft.indexOf(word);
   if (existing >= 0) onlineDraft.splice(existing, 1);
   else if (onlineDraft.length < 15) onlineDraft.push(word);
+  saveActiveGame();
   renderOnlineRoom();
 }
 
 function clearOnlineDraft() {
   onlineDraft = [];
+  saveActiveGame();
   renderOnlineRoom();
 }
 
@@ -1331,7 +1613,7 @@ function submitOnlineAnswer() {
   if (roomRole === "host") handleRoomSubmit(roomState.hostId, onlineDraft);
   else if (roomConnection && roomConnection.open) {
     roomConnection.send({ type: "submit", answer: onlineDraft.slice() });
-    onlineDraft = [];
+    saveActiveGame();
   }
 }
 
@@ -1418,6 +1700,11 @@ function removeRoomPlayer(id) {
 
 function leaveOnlineRoom(showMenu = true) {
   clearRoomCountdown();
+  if (roomRole === "guest" && roomConnection && roomConnection.open) {
+    roomConnection.send({ type: "leave" });
+  }
+  roomDisconnectTimers.forEach(timer => clearTimeout(timer));
+  roomDisconnectTimers.clear();
   const peer = roomPeer;
   roomConnections.forEach(connection => connection.close());
   roomConnections.clear();
@@ -1517,9 +1804,11 @@ function renderOnlineRoom() {
     content = `
       <div class="label">${copy("roomVoteHeading")}</div>
       <div class="prompt">${escapeHtml(roomState.prompt)}</div>
+      <p>${copy("roomVoteInstructions")}</p>
       ${hasVoted ? `<div class="notice">${copy("roomWaitVotes")}</div>` :
         voteOptions.map((option, index) => `
-          <button class="room-answer-option" onclick="voteOnline(this.dataset.voteToken)"
+          <button class="room-answer-option" aria-label="${copy("roomVoteForAnswer", { number: index + 1 })}"
+            onclick="voteOnline(this.dataset.voteToken)"
             data-vote-token="${escapeHtml(option.token)}">
             <span class="label">${index + 1}</span><br>${escapeHtml(option.text)}
           </button>
@@ -1699,6 +1988,7 @@ function addWord(i) {
   if (answer.length >= 15 || answer.includes(bank[i]) || !wordButton || wordButton.disabled) return;
 
   answer.push(bank[i]);
+  saveActiveGame();
   wordButton.disabled = true;
   wordButton.classList.add("used");
   appendAnswerTile(bank[i], answer.length - 1);
@@ -1707,6 +1997,7 @@ function addWord(i) {
 function removeWord(i) {
   const answer = getAnswer();
   const [word] = answer.splice(i, 1);
+  saveActiveGame();
   const bankIndex = banks[current].indexOf(word);
   const wordButton = document.querySelector(`[data-word-index="${bankIndex}"]`);
   if (wordButton) {
@@ -1732,6 +2023,7 @@ function removeWord(i) {
 function clearAnswer() {
   const answer = getAnswer();
   answer.splice(0, answer.length);
+  saveActiveGame();
   banks[current].forEach((_, index) => {
     const wordButton = document.querySelector(`[data-word-index="${index}"]`);
     if (wordButton) {
@@ -2028,6 +2320,17 @@ loadGameData().catch(error => {
     ? gameText.text.loadError
     : "Could not load game-text.json. Please serve the game files from a local web server and try again.";
 });
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    saveActiveGame();
+    return;
+  }
+  scheduleRoomCountdown();
+  if (roomState && roomRole) renderOnlineRoom();
+});
+
+window.addEventListener("pagehide", saveActiveGame);
 
 if ("serviceWorker" in navigator && location.protocol !== "file:") {
   navigator.serviceWorker.register("./service-worker.js")
